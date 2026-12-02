@@ -1,4 +1,5 @@
-import OpenAI from 'openai';
+import GigaChat from 'gigachat';
+import { Agent } from 'node:https';
 import {
   getBoards,
   getSettings,
@@ -9,10 +10,31 @@ import {
 } from './api.js';
 import { fmt } from './helpers.js';
 
-const gemini = new OpenAI({
-  apiKey: process.env.API_GEMINI_KEY,
-  baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai/',
-});
+const DEFAULT_MODEL = 'GigaChat';
+const DEFAULT_SCOPE = 'GIGACHAT_API_PERS';
+const DEFAULT_BASE_URL = 'https://gigachat.devices.sberbank.ru/api/v1';
+
+type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
+
+function credentials(): string {
+  const value = process.env.GIGACHAT_CREDENTIALS?.trim();
+  if (!value) throw new Error('GIGACHAT_CREDENTIALS не задан');
+  return value;
+}
+
+function modelName(): string {
+  return process.env.GIGACHAT_MODEL?.trim() || DEFAULT_MODEL;
+}
+
+function createClient(): GigaChat {
+  return new GigaChat({
+    credentials: credentials(),
+    scope: process.env.GIGACHAT_SCOPE?.trim() || DEFAULT_SCOPE,
+    baseUrl: process.env.GIGACHAT_BASE_URL?.trim() || DEFAULT_BASE_URL,
+    timeout: 90,
+    httpsAgent: new Agent({ rejectUnauthorized: false }),
+  });
+}
 
 function catalogText(boards: Board[]) {
   if (!boards.length) return 'Каталог пуст или недоступен.';
@@ -74,27 +96,54 @@ async function shopContext() {
   ].join('\n');
 }
 
+async function chatComplete(messages: ChatMessage[], attempt = 1): Promise<string> {
+  const maxAttempts = 3;
+  const model = modelName();
+
+  try {
+    const client = createClient();
+    const completion = await client.chat({
+      model,
+      temperature: 0.3,
+      messages,
+    });
+
+    const content = completion.choices[0]?.message.content?.trim();
+    if (!content) throw new Error('GigaChat вернула пустой ответ');
+    return content.slice(0, 4000);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const retryable =
+      /429|5\d\d|timeout|ECONNRESET|fetch failed|socket|network/i.test(msg) ||
+      msg.includes('401');
+
+    if (retryable && attempt < maxAttempts) {
+      console.warn(`[gigachat] retry ${attempt}/${maxAttempts} (${model}):`, msg);
+      await new Promise((r) => setTimeout(r, 1000 * attempt));
+      return chatComplete(messages, attempt + 1);
+    }
+
+    throw err instanceof Error ? err : new Error(msg);
+  }
+}
+
 export async function askAboutBoards(question: string) {
   const context = await shopContext();
+  const messages: ChatMessage[] = [
+    {
+      role: 'system',
+      content: [
+        'Ты помощник магазина Prostor (сап-борды / SUP).',
+        'Отвечай на вопросы о магазине, товарах, ценах, доставке, гарантии и контактах.',
+        'Если вопрос не связан с магазином или сап-бордами — вежливо откажи.',
+        'Используй только данные ниже. Не выдумывай цены, модели и контакты.',
+        'Отвечай кратко на русском. Markdown: **жирный**, *курсив*, списки через - .',
+        '',
+        context,
+      ].join('\n'),
+    },
+    { role: 'user', content: question },
+  ];
 
-  const res = await gemini.chat.completions.create({
-    model: 'gemini-3.6-flash',
-    messages: [
-      {
-        role: 'system',
-        content: [
-          'Ты помощник магазина Prostor (сап-борды / SUP).',
-          'Отвечай на вопросы о магазине, товарах, ценах, доставке, гарантии и контактах.',
-          'Если вопрос не связан с магазином или сап-бордами — вежливо откажи.',
-          'Используй только данные ниже. Не выдумывай цены, модели и контакты.',
-          'Отвечай кратко на русском. Markdown: **жирный**, *курсив*, списки через - .',
-          '',
-          context,
-        ].join('\n'),
-      },
-      { role: 'user', content: question },
-    ],
-  });
-
-  return res.choices[0]?.message?.content?.slice(0, 4000) ?? 'Нет ответа';
+  return chatComplete(messages);
 }

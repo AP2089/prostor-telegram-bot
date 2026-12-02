@@ -1,5 +1,5 @@
 import { Bot } from 'grammy';
-import { askAboutBoards } from '../gemini.js';
+import { askAboutBoards } from '../gigachat.js';
 import { cancelKb, backKb, mdToHtml, HTML } from '../helpers.js';
 import type { Ctx } from '../types/common.js';
 
@@ -35,11 +35,14 @@ export async function handleAiText(ctx: Ctx, text: string) {
     }
   } catch (err) {
     console.error('AI error:', err);
-    await ctx.api.editMessageText(
-      ctx.chat!.id,
-      thinking.message_id,
-      'Ошибка AI. Попробуйте позже.',
-      { reply_markup: backKb() },
-    );
+    const msg = err instanceof Error ? err.message : String(err);
+    let detail = 'Ошибка AI. Попробуйте позже.';
+
+    if (msg.includes('GIGACHAT_CREDENTIALS')) detail = 'Не задан GIGACHAT_CREDENTIALS.';
+    else if (msg.trim()) detail = msg.slice(0, 500);
+
+    await ctx.api.editMessageText(ctx.chat!.id, thinking.message_id, detail, {
+      reply_markup: backKb(),
+    });
   }
 }
